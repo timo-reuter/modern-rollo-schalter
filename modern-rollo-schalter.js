@@ -1,15 +1,41 @@
 /**
- * Modern Rollo-Schalter for Home Assistant (v1.0)
- * - Identisches Design-System wie modern-temp-card, modern-mehrfach-dimm-schalter & modern-mehrfach-schalter
- * - Animierte SVG-Fensterbühne mit Lamellen-Behang, Himmel, Sonne, Sprossen & Richtungspfeil
- * - Vollständiger Dark- & Light-Mode-Support (theme: auto | dark | light)
- * - Sendet ausschließlich cover.open_cover, cover.close_cover & cover.stop_cover (keine Auto-Abschaltung)
- * - Einstellbare Fahrzeiten (travel_time_up / travel_time_down, auch Dezimalwerte) mit Echtzeit-Restzeit
- * - Integriertes Zahnrad-Schnellmenü mit Live-YAML-Export + HA UI Card Editor
+ * Modern Rollo-Schalter for Home Assistant (v1.1)
+ * Design-System passend zur modern-temp-card, modern-mehrfach-dimm-schalter & modern-mehrfach-schalter:
+ * - Steuert genau ein Rollo (cover.*) mit "Rauf", "Runter" und optional "Stopp" (reine SVG-Icons)
+ * - Sendet ausschließlich cover.open_cover, cover.close_cover, cover.stop_cover (keine Auto-Abschaltung)
+ * - Zeitgenaue Rollo-Animation anhand travel_time_down / travel_time_up (Sekunden, auch Dezimal)
+ * - Reload-sicher nach F5 über gespeicherten Startzeitpunkt (localStorage) + last_changed-Fallback
+ * - Stopp hält den Behang ohne Springen exakt an der aktuellen Position an
+ * - Animierte SVG-Wetter-Aussicht im Fenster (weather.* + optional sun.sun Nacht-Erkennung)
+ * - Dark- & Light-Mode, Ambient-Glow, Zahnrad-Schnellmenü, YAML-Export & visueller UI-Editor
  */
 
-const ACCENT_SWATCHES = ['#f97316', '#f59e0b', '#10b981', '#3b82f6', '#8b5cf6', '#ef4444'];
-const GLASS_HEIGHT = 142;
+const MRS_ACCENT_SWATCHES = [
+  '#f97316', // Orange (Standard)
+  '#10b981', // Smaragd
+  '#3b82f6', // Blau
+  '#f59e0b', // Bernstein
+  '#8b5cf6', // Violett
+  '#06b6d4'  // Cyan
+];
+
+const MRS_WEATHER_LABELS = {
+  'sunny': 'Sonnig',
+  'clear-night': 'Klare Nacht',
+  'partlycloudy': 'Leicht bewölkt',
+  'cloudy': 'Bewölkt',
+  'rainy': 'Regen',
+  'pouring': 'Starkregen',
+  'lightning': 'Gewitter',
+  'lightning-rainy': 'Gewitter & Regen',
+  'snowy': 'Schnee',
+  'snowy-rainy': 'Schneeregen',
+  'hail': 'Hagel',
+  'fog': 'Nebel',
+  'windy': 'Windig',
+  'windy-variant': 'Windig & bewölkt',
+  'exceptional': 'Unwetter'
+};
 
 class ModernRolloSchalter extends HTMLElement {
   constructor() {
@@ -17,41 +43,35 @@ class ModernRolloSchalter extends HTMLElement {
     this.attachShadow({ mode: 'open' });
     this._config = {};
     this._hass = null;
-    this._structKey = '';
     this._settingsOpen = false;
+    this._structKey = '';
     this._uid = 'mrs-' + Math.random().toString(36).slice(2, 9);
 
-    // Animations- & Positionszustand
-    // closedFrac: 0 = komplett offen (100 % offen), 1 = komplett geschlossen (0 % offen)
-    this._closedFrac = 0;
-    this._direction = 'idle'; // 'idle' | 'up' | 'down'
-    this._animStartTs = 0;
-    this._animStartClosed = 0;
-    this._animDurationMs = 0;
-    this._rafId = null;
-    this._lastHaState = null;
-    this._lastHaPos = null;
-    this._manualOverrideUntil = 0;
+    // Animations- & Positionsstatus (0 = oben/offen, 100 = unten/geschlossen)
+    this._position = 0;
+    this._direction = 'idle'; // 'idle' | 'opening' | 'closing'
+    this._animFrame = null;
+    this._lastStateSig = '';
+    this._lastWeatherKey = '';
   }
 
   static getStubConfig(hass) {
-    let entity = 'cover.rollo_kuche';
-    let title = 'Rollo Küche';
+    let defaultCover = '';
+    let defaultWeather = '';
     if (hass && hass.states) {
-      const firstCover = Object.keys(hass.states).find((eid) => eid.startsWith('cover.'));
-      if (firstCover) {
-        entity = firstCover;
-        title = hass.states[firstCover]?.attributes?.friendly_name || title;
-      }
+      defaultCover = Object.keys(hass.states).find((eid) => eid.startsWith('cover.')) || '';
+      defaultWeather = Object.keys(hass.states).find((eid) => eid.startsWith('weather.')) || '';
     }
     return {
-      entity,
-      title,
+      entity: defaultCover || 'cover.rollo_kuche',
+      title: 'Küche',
+      subtitle: 'Rollo Ostseite',
       accent_color: '#f97316',
-      travel_time_up: 30,
       travel_time_down: 30,
+      travel_time_up: 30,
       show_stop: true,
-      theme: 'auto' // 'auto' | 'dark' | 'light'
+      weather_entity: defaultWeather || '',
+      use_sun: true
     };
   }
 
@@ -61,37 +81,64 @@ class ModernRolloSchalter extends HTMLElement {
 
   setConfig(config) {
     if (!config || !config.entity) {
-      throw new Error('Bitte eine cover.* Entität unter "entity" angeben.');
+      throw new Error('Bitte eine Rollo-Entität (entity: cover.*) angeben.');
     }
+
+    const downRaw = Number(config.travel_time_down);
+    const upRaw = Number(config.travel_time_up);
 
     this._config = {
       entity: String(config.entity).trim(),
-      title: config.title ? String(config.title) : '',
-      accent_color: config.accent_color ? String(config.accent_color) : '#f97316',
-      travel_time_up: Math.max(0.5, Number(config.travel_time_up) || 30),
-      travel_time_down: Math.max(0.5, Number(config.travel_time_down) || 30),
+      name: config.name ? String(config.name).trim() : '',
+      title: config.title ? String(config.title).trim() : '',
+      subtitle: config.subtitle !== undefined ? String(config.subtitle).trim() : '',
+      icon: config.icon ? String(config.icon).trim() : '',
+      accent_color: config.accent_color || '#f97316',
+      travel_time_down: Number.isFinite(downRaw) && downRaw > 0 ? downRaw : 30,
+      travel_time_up: Number.isFinite(upRaw) && upRaw > 0 ? upRaw : 30,
       show_stop: config.show_stop !== false,
-      theme: ['dark', 'light', 'auto'].includes(config.theme) ? config.theme : 'auto'
+      weather_entity: config.weather_entity ? String(config.weather_entity).trim() : '',
+      use_sun: config.use_sun !== false
     };
 
-    this._syncStructureIfNeeded();
-    if (this._hass) {
-      this._syncWithHassState();
-      this._renderUi(this._getRemainingSec());
+    const nextStructKey = JSON.stringify({
+      entity: this._config.entity,
+      show_stop: this._config.show_stop,
+      weather_entity: this._config.weather_entity
+    });
+
+    if (nextStructKey !== this._structKey) {
+      this._structKey = nextStructKey;
+      this._lastWeatherKey = '';
+      this._renderSkeleton();
+      this._restorePersistedState();
     }
+
+    this._applyThemeColors();
+    if (this._hass) {
+      this._syncFromHass();
+      this._updateWeatherScene();
+    } else {
+      this._updateWeatherScene();
+    }
+    this._renderPosition();
   }
 
   set hass(hass) {
     this._hass = hass;
-    if (!this._config.entity) return;
+    if (!this._config.entity || !this._structKey) return;
+    this._syncFromHass();
+    this._updateWeatherScene();
+  }
 
-    this._syncStructureIfNeeded();
-    this._syncWithHassState();
-    this._renderUi(this._getRemainingSec());
+  connectedCallback() {
+    if (this._direction !== 'idle' && !this._animFrame) {
+      this._startAnimationLoop();
+    }
   }
 
   disconnectedCallback() {
-    this._stopRaf();
+    this._stopAnimationLoop();
   }
 
   getCardSize() {
@@ -105,20 +152,75 @@ class ModernRolloSchalter extends HTMLElement {
     };
   }
 
-  /* --------------------------------------------------------------------------
-     Theme- & Farb-Hilfsfunktionen
-     -------------------------------------------------------------------------- */
-  _isLightMode() {
-    if (this._config.theme === 'light') return true;
-    if (this._config.theme === 'dark') return false;
-    if (this._hass?.themes && typeof this._hass.themes.darkMode === 'boolean') {
-      return !this._hass.themes.darkMode;
+  _storageKey() {
+    return `mrs_state_v1_${this._config.entity}`;
+  }
+
+  _saveState(data) {
+    try {
+      localStorage.setItem(this._storageKey(), JSON.stringify(data));
+    } catch (_) {}
+  }
+
+  _loadSavedState() {
+    try {
+      const raw = localStorage.getItem(this._storageKey());
+      return raw ? JSON.parse(raw) : null;
+    } catch (_) {
+      return null;
     }
-    return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+  }
+
+  _restorePersistedState() {
+    const saved = this._loadSavedState();
+    if (!saved) {
+      this._position = 0;
+      this._direction = 'idle';
+      return;
+    }
+
+    const pos = Number(saved.position);
+    if (Number.isFinite(pos)) {
+      this._position = Math.max(0, Math.min(100, pos));
+    }
+
+    if (saved.direction === 'opening' || saved.direction === 'closing') {
+      const startTs = Number(saved.startTs) || Date.now();
+      const startPos = Number.isFinite(Number(saved.startPos)) ? Number(saved.startPos) : this._position;
+      const durationMs = Math.max(100, Number(saved.durationMs) || 30000);
+      const elapsed = Math.max(0, Date.now() - startTs);
+      const progress = Math.min(1, elapsed / durationMs);
+
+      if (saved.direction === 'closing') {
+        this._position = startPos + (100 - startPos) * progress;
+      } else {
+        this._position = startPos * (1 - progress);
+      }
+
+      if (progress < 1) {
+        this._direction = saved.direction;
+        this._startAnimationLoop();
+      } else {
+        this._direction = 'idle';
+        this._position = saved.direction === 'closing' ? 100 : 0;
+        this._saveState({ direction: 'idle', position: this._position, startPos: this._position, startTs: Date.now(), durationMs: 0 });
+      }
+    } else {
+      this._direction = 'idle';
+    }
+  }
+
+  _esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   _hexToRgb(hex) {
-    const clean = String(hex || '#f97316').trim().replace('#', '');
+    const clean = String(hex || '#f97316').replace('#', '');
     const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
     const num = parseInt(full, 16);
     if (!Number.isFinite(num)) return { r: 249, g: 115, b: 22 };
@@ -131,251 +233,534 @@ class ModernRolloSchalter extends HTMLElement {
       : `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})`;
   }
 
-  _esc(str) {
-    return String(str ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
+  _applyThemeColors() {
+    const rgb = this._hexToRgb(this._config.accent_color);
+    this.style.setProperty('--mrs-accent', this._rgbCss(rgb));
+    this.style.setProperty('--mrs-accent-soft', this._rgbCss(rgb, 0.14));
+    this.style.setProperty('--mrs-accent-border', this._rgbCss(rgb, 0.45));
   }
 
-  _getDisplayTitle() {
-    if (this._config.title) return this._config.title;
-    return this._hass?.states?.[this._config.entity]?.attributes?.friendly_name || this._config.entity;
-  }
-
-  /* --------------------------------------------------------------------------
-     Synchronisation mit Home Assistant cover.* Status
-     -------------------------------------------------------------------------- */
-  _syncWithHassState() {
-    const stateObj = this._hass?.states?.[this._config.entity];
-    if (!stateObj) return;
-
-    const haState = stateObj.state; // 'open' | 'closed' | 'opening' | 'closing' | 'unavailable'
-    const haPos = typeof stateObj.attributes?.current_position === 'number'
-      ? Math.max(0, Math.min(100, stateObj.attributes.current_position))
-      : null;
-
-    const stateChanged = haState !== this._lastHaState;
-    const posChanged = haPos !== null && haPos !== this._lastHaPos;
-    this._lastHaState = haState;
-    this._lastHaPos = haPos;
-
-    // Direkt nach Benutzer-Klick kurze Schutzzeit, damit die Animation flüssig startet
-    if (Date.now() < this._manualOverrideUntil) return;
-
-    if (posChanged && this._direction === 'idle') {
-      this._closedFrac = (100 - haPos) / 100;
+  _getCurrentPositionFromSaved() {
+    const saved = this._loadSavedState();
+    if (!saved || (saved.direction !== 'opening' && saved.direction !== 'closing')) {
+      return this._position;
     }
+    const startTs = Number(saved.startTs) || Date.now();
+    const startPos = Number.isFinite(Number(saved.startPos)) ? Number(saved.startPos) : this._position;
+    const durationMs = Math.max(100, Number(saved.durationMs) || 30000);
+    const elapsed = Math.max(0, Date.now() - startTs);
+    const progress = Math.min(1, elapsed / durationMs);
 
-    if (stateChanged) {
-      if (haState === 'opening') {
-        this._startAnimation('up');
-      } else if (haState === 'closing') {
-        this._startAnimation('down');
-      } else if (haState === 'open') {
-        this._stopRaf();
+    return saved.direction === 'closing'
+      ? startPos + (100 - startPos) * progress
+      : startPos * (1 - progress);
+  }
+
+  _startMove(direction) {
+    const currentPos = this._getCurrentPositionFromSaved();
+    this._position = Math.max(0, Math.min(100, currentPos));
+    this._direction = direction;
+
+    const totalSec = direction === 'closing' ? this._config.travel_time_down : this._config.travel_time_up;
+    const remainingFraction = direction === 'closing'
+      ? Math.max(0, (100 - this._position) / 100)
+      : Math.max(0, this._position / 100);
+
+    // Dauer nur beim Start berechnen – bei 0% Restweg kurze Sicherheitsdauer vermeiden
+    const durationMs = Math.max(50, totalSec * 1000 * (remainingFraction > 0.005 ? remainingFraction : 1));
+    const effectiveStartPos = remainingFraction > 0.005
+      ? this._position
+      : (direction === 'closing' ? 0 : 100);
+
+    this._position = effectiveStartPos;
+    this._saveState({
+      direction,
+      startPos: effectiveStartPos,
+      position: effectiveStartPos,
+      startTs: Date.now(),
+      durationMs
+    });
+
+    this._startAnimationLoop();
+    this._renderPosition();
+  }
+
+  _stopMove(save = true) {
+    const frozenPos = Math.max(0, Math.min(100, this._getCurrentPositionFromSaved()));
+    this._stopAnimationLoop();
+    this._position = frozenPos;
+    this._direction = 'idle';
+    if (save) {
+      this._saveState({
+        direction: 'idle',
+        startPos: frozenPos,
+        position: frozenPos,
+        startTs: Date.now(),
+        durationMs: 0
+      });
+    }
+    this._renderPosition();
+  }
+
+  _startAnimationLoop() {
+    this._stopAnimationLoop();
+    const tick = () => {
+      const saved = this._loadSavedState();
+      if (!saved || (saved.direction !== 'opening' && saved.direction !== 'closing')) {
         this._direction = 'idle';
-        this._closedFrac = haPos !== null ? (100 - haPos) / 100 : 0;
-      } else if (haState === 'closed') {
-        this._stopRaf();
-        this._direction = 'idle';
-        this._closedFrac = haPos !== null ? (100 - haPos) / 100 : 1;
-      }
-    }
-  }
-
-  /* --------------------------------------------------------------------------
-     Aktionen: Sendet ausschließlich open_cover, close_cover & stop_cover
-     -------------------------------------------------------------------------- */
-  _sendAction(dir) {
-    if (!this._hass || !this._config.entity) return;
-    this._manualOverrideUntil = Date.now() + 900;
-
-    if (dir === 'up') {
-      this._hass.callService('cover', 'open_cover', { entity_id: this._config.entity });
-      this._startAnimation('up');
-    } else if (dir === 'down') {
-      this._hass.callService('cover', 'close_cover', { entity_id: this._config.entity });
-      this._startAnimation('down');
-    } else if (dir === 'stop') {
-      this._hass.callService('cover', 'stop_cover', { entity_id: this._config.entity });
-      this._stopRaf();
-      this._direction = 'idle';
-      this._renderUi(0);
-    }
-  }
-
-  _startAnimation(dir) {
-    this._stopRaf();
-    this._direction = dir;
-    this._animStartClosed = this._closedFrac;
-    this._animStartTs = performance.now();
-
-    if (dir === 'down') {
-      const remainingFrac = Math.max(0, 1 - this._closedFrac);
-      this._animDurationMs = remainingFrac * this._config.travel_time_down * 1000;
-    } else if (dir === 'up') {
-      const remainingFrac = Math.max(0, this._closedFrac);
-      this._animDurationMs = remainingFrac * this._config.travel_time_up * 1000;
-    }
-
-    if (this._animDurationMs <= 30) {
-      this._closedFrac = dir === 'down' ? 1 : 0;
-      this._direction = 'idle';
-      this._renderUi(0);
-      return;
-    }
-
-    const tick = (now) => {
-      const elapsed = now - this._animStartTs;
-      const t = Math.min(1, elapsed / this._animDurationMs);
-
-      if (this._direction === 'down') {
-        this._closedFrac = this._animStartClosed + (1 - this._animStartClosed) * t;
-      } else if (this._direction === 'up') {
-        this._closedFrac = this._animStartClosed * (1 - t);
-      }
-
-      if (t >= 1) {
-        this._closedFrac = this._direction === 'down' ? 1 : 0;
-        this._direction = 'idle';
-        this._rafId = null;
-        this._renderUi(0);
+        this._animFrame = null;
+        this._renderPosition();
         return;
       }
 
-      this._renderUi(Math.max(0, (this._animDurationMs - elapsed) / 1000));
-      this._rafId = requestAnimationFrame(tick);
+      const startTs = Number(saved.startTs) || Date.now();
+      const startPos = Number.isFinite(Number(saved.startPos)) ? Number(saved.startPos) : this._position;
+      const durationMs = Math.max(50, Number(saved.durationMs) || 30000);
+      const elapsed = Math.max(0, Date.now() - startTs);
+      const progress = Math.min(1, elapsed / durationMs);
+
+      this._position = saved.direction === 'closing'
+        ? startPos + (100 - startPos) * progress
+        : startPos * (1 - progress);
+
+      this._renderPosition();
+
+      if (progress < 1) {
+        this._animFrame = requestAnimationFrame(tick);
+      } else {
+        this._direction = 'idle';
+        this._position = saved.direction === 'closing' ? 100 : 0;
+        this._saveState({
+          direction: 'idle',
+          startPos: this._position,
+          position: this._position,
+          startTs: Date.now(),
+          durationMs: 0
+        });
+        this._animFrame = null;
+        this._renderPosition();
+      }
     };
-
-    this._rafId = requestAnimationFrame(tick);
-    this._renderUi(this._animDurationMs / 1000);
+    this._animFrame = requestAnimationFrame(tick);
   }
 
-  _getRemainingSec() {
-    if (this._direction === 'idle' || this._animDurationMs <= 0) return 0;
-    const elapsed = performance.now() - this._animStartTs;
-    return Math.max(0, (this._animDurationMs - elapsed) / 1000);
-  }
-
-  _stopRaf() {
-    if (this._rafId !== null) {
-      cancelAnimationFrame(this._rafId);
-      this._rafId = null;
+  _stopAnimationLoop() {
+    if (this._animFrame) {
+      cancelAnimationFrame(this._animFrame);
+      this._animFrame = null;
     }
   }
 
-  /* --------------------------------------------------------------------------
-     Shadow-DOM Skeleton & Styling (1:1 wie Canvas-Vorschau)
-     -------------------------------------------------------------------------- */
-  _syncStructureIfNeeded() {
-    const nextKey = JSON.stringify({
-      isLight: this._isLightMode(),
-      showStop: this._config.show_stop,
-      entity: this._config.entity
-    });
-    if (nextKey !== this._structKey) {
-      this._structKey = nextKey;
-      this._renderSkeleton();
+  _syncFromHass() {
+    if (!this._hass) return;
+    const stateObj = this._hass.states?.[this._config.entity];
+    if (!stateObj) return;
+
+    const titleEl = this.shadowRoot.getElementById(`${this._uid}-title`);
+    const subEl = this.shadowRoot.getElementById(`${this._uid}-subtitle`);
+    const displayTitle = this._config.title || this._config.name || stateObj.attributes?.friendly_name || this._config.entity;
+    if (titleEl) titleEl.textContent = displayTitle;
+    if (subEl && this._config.subtitle) subEl.textContent = this._config.subtitle;
+
+    const state = stateObj.state;
+    const lastChanged = stateObj.last_changed || '';
+    const sig = `${state}|${lastChanged}`;
+
+    // Nur bei echter Zustandsänderung reagieren (Dauer nicht bei jedem Update neu setzen)
+    if (sig !== this._lastStateSig) {
+      const isInitial = this._lastStateSig === '';
+      this._lastStateSig = sig;
+      const saved = this._loadSavedState();
+
+      if (state === 'opening' || state === 'closing') {
+        if (!isInitial || !saved || saved.direction !== state) {
+          const lcTs = lastChanged ? new Date(lastChanged).getTime() : Date.now();
+          const totalSec = state === 'closing' ? this._config.travel_time_down : this._config.travel_time_up;
+          const durationMs = Math.max(100, totalSec * 1000);
+          const startPos = state === 'closing' ? 0 : 100;
+          const elapsed = Math.max(0, Date.now() - lcTs);
+          if (elapsed < durationMs) {
+            this._direction = state;
+            this._saveState({
+              direction: state,
+              startPos,
+              position: startPos,
+              startTs: lcTs,
+              durationMs
+            });
+            this._startAnimationLoop();
+          } else {
+            this._direction = 'idle';
+            this._position = state === 'closing' ? 100 : 0;
+          }
+        }
+      } else if (state === 'open') {
+        if (!isInitial && this._direction !== 'idle') {
+          this._position = 0;
+          this._direction = 'idle';
+          this._stopAnimationLoop();
+        } else if (isInitial && this._direction === 'idle') {
+          this._position = saved?.position !== undefined ? Number(saved.position) : 0;
+        }
+      } else if (state === 'closed') {
+        if (!isInitial && this._direction !== 'idle') {
+          this._position = 100;
+          this._direction = 'idle';
+          this._stopAnimationLoop();
+        } else if (isInitial && this._direction === 'idle') {
+          this._position = 100;
+        }
+      }
+
+      if (typeof stateObj.attributes?.current_position === 'number' && this._direction === 'idle') {
+        // Home Assistant: 100 = offen, 0 = geschlossen -> intern invertiert (0 = oben, 100 = unten)
+        this._position = Math.max(0, Math.min(100, 100 - stateObj.attributes.current_position));
+      }
+    }
+
+    this._renderPosition();
+  }
+
+  _sendCommand(cmd) {
+    if (!this._hass || !this._config.entity) return;
+    if (cmd === 'open') {
+      this._startMove('opening');
+      this._hass.callService('cover', 'open_cover', { entity_id: this._config.entity });
+    } else if (cmd === 'close') {
+      this._startMove('closing');
+      this._hass.callService('cover', 'close_cover', { entity_id: this._config.entity });
+    } else if (cmd === 'stop') {
+      this._stopMove(true);
+      this._hass.callService('cover', 'stop_cover', { entity_id: this._config.entity });
+    }
+  }
+
+  _getWeatherContext() {
+    const weatherEntity = this._config.weather_entity;
+    const weatherObj = weatherEntity && this._hass?.states?.[weatherEntity];
+    const sunObj = this._config.use_sun && this._hass?.states?.['sun.sun'];
+    const isNight = Boolean(sunObj && sunObj.state === 'below_horizon');
+
+    if (!weatherObj) {
+      return {
+        condition: isNight ? 'clear-night' : 'sunny',
+        isNight,
+        temp: null,
+        label: ''
+      };
+    }
+
+    let condition = String(weatherObj.state || 'sunny').toLowerCase();
+    if (condition === 'unavailable' || condition === 'unknown') {
+      condition = isNight ? 'clear-night' : 'sunny';
+    }
+    if (condition === 'clear-night') {
+      return {
+        condition: 'clear-night',
+        isNight: true,
+        temp: typeof weatherObj.attributes?.temperature === 'number' ? weatherObj.attributes.temperature : null,
+        label: MRS_WEATHER_LABELS[condition] || 'Klare Nacht'
+      };
+    }
+    if (isNight && condition === 'sunny') {
+      condition = 'clear-night';
+    }
+
+    return {
+      condition,
+      isNight: isNight || condition === 'clear-night',
+      temp: typeof weatherObj.attributes?.temperature === 'number' ? weatherObj.attributes.temperature : null,
+      label: MRS_WEATHER_LABELS[condition] || condition
+    };
+  }
+
+  _buildWeatherSvg(condition, isNight) {
+    const u = this._uid;
+    const isCloudy = ['partlycloudy', 'cloudy', 'rainy', 'pouring', 'lightning', 'lightning-rainy', 'snowy', 'snowy-rainy', 'hail', 'windy-variant', 'exceptional'].includes(condition);
+    const isHeavyCloud = ['cloudy', 'rainy', 'pouring', 'lightning', 'lightning-rainy', 'snowy-rainy', 'hail', 'exceptional'].includes(condition);
+    const hasSun = ['sunny', 'partlycloudy', 'windy'].includes(condition) && !isNight;
+    const hasMoon = isNight && !['pouring', 'lightning', 'lightning-rainy'].includes(condition);
+    const hasStars = isNight && ['clear-night', 'partlycloudy', 'windy', 'fog'].includes(condition);
+    const hasRain = ['rainy', 'pouring', 'lightning-rainy', 'snowy-rainy', 'exceptional'].includes(condition);
+    const isPouring = ['pouring', 'lightning-rainy', 'exceptional'].includes(condition);
+    const hasLightning = ['lightning', 'lightning-rainy', 'exceptional'].includes(condition);
+    const hasSnow = ['snowy', 'snowy-rainy', 'hail'].includes(condition);
+    const hasFog = condition === 'fog';
+    const hasWind = ['windy', 'windy-variant'].includes(condition);
+
+    let skyTop = '#38bdf8';
+    let skyMid = '#7dd3fc';
+    let skyBot = '#e0f2fe';
+
+    if (isNight) {
+      skyTop = '#090d1a';
+      skyMid = '#131d38';
+      skyBot = '#223154';
+    } else if (hasLightning || isPouring) {
+      skyTop = '#1f2937';
+      skyMid = '#374151';
+      skyBot = '#4b5563';
+    } else if (condition === 'rainy' || condition === 'snowy-rainy' || condition === 'hail') {
+      skyTop = '#334155';
+      skyMid = '#475569';
+      skyBot = '#94a3b8';
+    } else if (condition === 'cloudy' || condition === 'windy-variant') {
+      skyTop = '#64748b';
+      skyMid = '#94a3b8';
+      skyBot = '#cbd5e1';
+    } else if (hasFog) {
+      skyTop = '#94a3b8';
+      skyMid = '#cbd5e1';
+      skyBot = '#e2e8f0';
+    } else if (condition === 'snowy') {
+      skyTop = '#60a5fa';
+      skyMid = '#bfdbfe';
+      skyBot = '#f1f5f9';
+    } else if (condition === 'partlycloudy' || condition === 'windy') {
+      skyTop = '#0ea5e9';
+      skyMid = '#7dd3fc';
+      skyBot = '#dbeafe';
+    }
+
+    const starsSvg = hasStars
+      ? `
+        <g class="wx-stars">
+          <circle cx="38" cy="24" r="1.1" fill="#ffffff" class="wx-twinkle t1" />
+          <circle cx="72" cy="18" r="1.3" fill="#fef08a" class="wx-twinkle t2" />
+          <circle cx="118" cy="30" r="1.0" fill="#ffffff" class="wx-twinkle t3" />
+          <circle cx="152" cy="20" r="1.2" fill="#e0f2fe" class="wx-twinkle t1" />
+          <circle cx="94" cy="48" r="0.9" fill="#ffffff" class="wx-twinkle t2" />
+          <circle cx="48" cy="64" r="0.9" fill="#e0f2fe" class="wx-twinkle t3" />
+          <circle cx="212" cy="26" r="1.1" fill="#ffffff" class="wx-twinkle t2" />
+        </g>
+      `
+      : '';
+
+    const sunSvg = hasSun
+      ? `
+        <g class="wx-sun" transform="translate(${condition === 'partlycloudy' ? 192 : 198}, 42)">
+          <circle r="30" fill="#fde047" opacity="0.22" class="wx-sun-pulse" />
+          <circle r="21" fill="#facc15" opacity="0.34" />
+          <circle r="14" fill="url(#${u}-sun-grad)" />
+        </g>
+      `
+      : '';
+
+    const moonSvg = hasMoon
+      ? `
+        <g transform="translate(196, 40)">
+          <circle r="22" fill="#fef08a" opacity="0.14" />
+          <path d="M 3 -14 A 14 14 0 1 0 14 6 A 11 11 0 1 1 3 -14 Z" fill="#fef9c3" />
+        </g>
+      `
+      : '';
+
+    const cloudColorA = isNight
+      ? (isHeavyCloud ? '#334155' : '#475569')
+      : (isHeavyCloud ? '#cbd5e1' : '#f8fafc');
+    const cloudColorB = isNight
+      ? '#1e293b'
+      : (hasLightning || isPouring ? '#64748b' : '#e2e8f0');
+
+    const cloudsSvg = isCloudy
+      ? `
+        <g class="wx-cloud wx-cloud-1" opacity="${isHeavyCloud ? '0.96' : '0.88'}">
+          <path d="M 28 60 H 126 A 14 14 0 0 0 124 32 A 22 22 0 0 0 82 26 A 17 17 0 0 0 50 34 A 13 13 0 0 0 28 60 Z" fill="${cloudColorA}" />
+        </g>
+        <g class="wx-cloud wx-cloud-2" opacity="${isHeavyCloud ? '0.92' : '0.72'}">
+          <path d="M 118 74 H 236 A 16 16 0 0 0 232 42 A 25 25 0 0 0 184 36 A 18 18 0 0 0 146 44 A 15 15 0 0 0 118 74 Z" fill="${cloudColorB}" />
+        </g>
+      `
+      : '';
+
+    const rainDrops = [];
+    if (hasRain) {
+      const count = isPouring ? 20 : 12;
+      for (let i = 0; i < count; i++) {
+        const x = 18 + ((i * 29) % 225);
+        const y = 30 + ((i * 19) % 90);
+        const delay = ((i * 0.13) % 1.1).toFixed(2);
+        const dur = isPouring ? '0.52s' : '0.82s';
+        rainDrops.push(
+          `<line x1="${x}" y1="${y}" x2="${x - 5}" y2="${y + (isPouring ? 15 : 10)}" stroke="#bae6fd" stroke-width="${isPouring ? '1.8' : '1.4'}" stroke-linecap="round" opacity="0.82" class="wx-rain" style="animation-duration:${dur}; animation-delay:-${delay}s;" />`
+        );
+      }
+    }
+
+    const snowFlakes = [];
+    if (hasSnow) {
+      for (let i = 0; i < 16; i++) {
+        const x = 16 + ((i * 31) % 228);
+        const y = 20 + ((i * 23) % 110);
+        const r = i % 3 === 0 ? 2.8 : 1.9;
+        const delay = ((i * 0.27) % 3.2).toFixed(2);
+        const dur = (2.8 + (i % 4) * 0.5).toFixed(2);
+        snowFlakes.push(
+          `<circle cx="${x}" cy="${y}" r="${r}" fill="#ffffff" opacity="0.92" class="wx-snow" style="animation-duration:${dur}s; animation-delay:-${delay}s;" />`
+        );
+      }
+    }
+
+    const lightningSvg = hasLightning
+      ? `
+        <rect x="0" y="0" width="260" height="170" fill="#fef9c3" class="wx-flash" opacity="0" />
+        <polygon points="146,66 132,102 146,102 136,136 168,94 152,94 164,66" fill="#fde047" class="wx-bolt" opacity="0" />
+      `
+      : '';
+
+    const fogSvg = hasFog
+      ? `
+        <g opacity="0.72">
+          <rect x="-30" y="56" width="260" height="18" rx="9" fill="#f8fafc" class="wx-fog wx-fog-1" />
+          <rect x="10" y="88" width="260" height="20" rx="10" fill="#f1f5f9" class="wx-fog wx-fog-2" />
+          <rect x="-20" y="122" width="270" height="22" rx="11" fill="#e2e8f0" class="wx-fog wx-fog-1" />
+        </g>
+      `
+      : '';
+
+    const windSvg = hasWind
+      ? `
+        <g fill="none" stroke="${isNight ? 'rgba(226,232,240,0.45)' : 'rgba(255,255,255,0.68)'}" stroke-width="2" stroke-linecap="round">
+          <path d="M 10 64 Q 70 54, 130 64 T 240 60" class="wx-wind" />
+          <path d="M -10 100 Q 55 90, 118 100 T 230 96" class="wx-wind wx-wind-2" />
+        </g>
+      `
+      : '';
+
+    const hillFillA = isNight ? '#111827' : (hasLightning || isPouring ? '#1f2937' : '#334155');
+    const hillFillB = isNight ? '#0b1220' : (condition === 'snowy' ? '#e2e8f0' : '#475569');
+
+    return `
+      <defs>
+        <linearGradient id="${u}-sky" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${skyTop}" />
+          <stop offset="58%" stop-color="${skyMid}" />
+          <stop offset="100%" stop-color="${skyBot}" />
+        </linearGradient>
+        <radialGradient id="${u}-sun-grad" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="#fef9c3" />
+          <stop offset="100%" stop-color="#facc15" />
+        </radialGradient>
+      </defs>
+      <rect x="0" y="0" width="260" height="170" fill="url(#${u}-sky)" />
+      ${starsSvg}
+      ${sunSvg}
+      ${moonSvg}
+      ${cloudsSvg}
+      ${lightningSvg}
+      ${rainDrops.join('')}
+      ${snowFlakes.join('')}
+      ${windSvg}
+      <path d="M 0 142 Q 68 124, 140 138 T 260 132 L 260 170 L 0 170 Z" fill="${hillFillA}" opacity="0.52" />
+      <path d="M 0 154 Q 90 138, 175 150 T 260 146 L 260 170 L 0 170 Z" fill="${hillFillB}" opacity="0.7" />
+      ${fogSvg}
+    `;
+  }
+
+  _updateWeatherScene() {
+    const group = this.shadowRoot.getElementById(`${this._uid}-weather-layer`);
+    const badge = this.shadowRoot.getElementById(`${this._uid}-wx-badge`);
+    if (!group) return;
+
+    const ctx = this._getWeatherContext();
+    const key = `${ctx.condition}|${ctx.isNight}|${ctx.temp ?? ''}`;
+    if (key !== this._lastWeatherKey) {
+      this._lastWeatherKey = key;
+      group.innerHTML = this._buildWeatherSvg(ctx.condition, ctx.isNight);
+    }
+
+    if (badge) {
+      if (ctx.label) {
+        const tempTxt = ctx.temp !== null ? ` · ${ctx.temp.toFixed(1).replace('.', ',')} °C` : '';
+        badge.textContent = `${ctx.label}${tempTxt}`;
+        badge.style.display = 'inline-flex';
+      } else {
+        badge.style.display = 'none';
+      }
     }
   }
 
   _renderSkeleton() {
-    const isLight = this._isLightMode();
-    const showStop = this._config.show_stop;
+    const u = this._uid;
+    const stopBtnHtml = this._config.show_stop
+      ? `
+        <button class="ctrl-btn stop-btn" id="${u}-btn-stop" title="Stopp">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor">
+            <rect x="6" y="6" width="12" height="12" rx="2.5"></rect>
+          </svg>
+          <span>Stopp</span>
+        </button>
+      `
+      : '';
 
     this.shadowRoot.innerHTML = `
       <style>
         :host {
           display: block;
-          --mrs-bg: var(--ha-card-background, var(--card-background-color, ${isLight ? '#ffffff' : '#18191c'}));
-          --mrs-elevated: ${isLight ? '#f8fafc' : '#202126'};
-          --mrs-surface: ${isLight ? 'rgba(15, 23, 42, 0.03)' : 'rgba(255, 255, 255, 0.035)'};
-          --mrs-surface-hover: ${isLight ? 'rgba(15, 23, 42, 0.065)' : 'rgba(255, 255, 255, 0.075)'};
-          --mrs-text: var(--primary-text-color, ${isLight ? '#111827' : '#f3f4f6'});
-          --mrs-muted: var(--secondary-text-color, ${isLight ? '#6b7280' : '#9ca3af'});
-          --mrs-divider: var(--divider-color, ${isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(255, 255, 255, 0.08)'});
+          --mrs-bg: var(--ha-card-background, var(--card-background-color, #18191c));
+          --mrs-surface: var(--secondary-background-color, rgba(255, 255, 255, 0.04));
+          --mrs-surface-hover: rgba(127, 127, 127, 0.16);
+          --mrs-border: var(--divider-color, rgba(255, 255, 255, 0.09));
+          --mrs-text: var(--primary-text-color, #f3f4f6);
+          --mrs-muted: var(--secondary-text-color, #9ca3af);
           --mrs-radius: var(--ha-card-border-radius, 18px);
-          --mrs-seg-bg: ${isLight ? 'rgba(15, 23, 42, 0.06)' : 'rgba(0, 0, 0, 0.28)'};
-          --mrs-stage-bg: ${isLight ? 'linear-gradient(180deg, #f8fafc 0%, #edf1f6 100%)' : 'linear-gradient(180deg, rgba(0, 0, 0, 0.28) 0%, rgba(255, 255, 255, 0.02) 100%)'};
-          --mrs-stage-border: ${isLight ? 'rgba(15, 23, 42, 0.09)' : 'rgba(255, 255, 255, 0.08)'};
-          --win-frame-outer: ${isLight ? '#e2e8f0' : '#272a32'};
-          --win-frame-inner: ${isLight ? '#cbd5e1' : '#343842'};
-          --win-frame-stroke: ${isLight ? 'rgba(15, 23, 42, 0.18)' : 'rgba(255, 255, 255, 0.14)'};
-          --win-sky-top: ${isLight ? '#7dd3fc' : '#1e3a5f'};
-          --win-sky-bot: ${isLight ? '#e0f2fe' : '#3b6998'};
-          --win-sun: ${isLight ? 'rgba(250, 204, 21, 0.9)' : 'rgba(253, 224, 71, 0.72)'};
-          --win-mullion: ${isLight ? 'rgba(255, 255, 255, 0.9)' : 'rgba(255, 255, 255, 0.22)'};
-          --win-sill: ${isLight ? '#cbd5e1' : '#323640'};
-          --slat-fill-1: ${isLight ? '#94a3b8' : '#3b404c'};
-          --slat-fill-2: ${isLight ? '#64748b' : '#2d313a'};
-          --slat-stroke: ${isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.10)'};
-          --slat-bottom: ${isLight ? '#475569' : '#4b5262'};
+          --mrs-accent: #f97316;
+          --mrs-accent-soft: rgba(249, 115, 22, 0.14);
+          --mrs-accent-border: rgba(249, 115, 22, 0.45);
         }
 
         ha-card {
-          position: relative;
           background: var(--mrs-bg);
           color: var(--mrs-text);
           border-radius: var(--mrs-radius);
-          border: 1px solid var(--mrs-divider);
-          box-shadow: ${isLight ? '0 10px 28px rgba(15, 23, 42, 0.08)' : '0 14px 36px rgba(0, 0, 0, 0.45)'};
-          overflow: hidden;
-          font-family: var(--paper-font-body1_-_font-family, "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+          border: 1px solid var(--mrs-border);
+          padding: 20px 22px 18px 22px;
           box-sizing: border-box;
+          font-family: var(--paper-font-body1_-_font-family, system-ui, -apple-system, sans-serif);
+          position: relative;
+          overflow: hidden;
         }
 
         .ambient-glow {
           position: absolute;
-          top: -78px;
-          left: -58px;
-          width: 310px;
-          height: 230px;
-          border-radius: 9999px;
+          top: -70px;
+          left: -50px;
+          width: 260px;
+          height: 200px;
+          border-radius: 50%;
+          background: var(--mrs-accent);
+          opacity: 0.10;
           filter: blur(58px);
           pointer-events: none;
-          transition: background-color 0.35s ease, opacity 0.35s ease;
-        }
-
-        .inner {
-          position: relative;
-          z-index: 1;
-          padding: 20px 22px 18px;
-        }
-
-        @media (max-width: 520px) {
-          .inner { padding: 16px; }
+          transition: background 0.35s ease, opacity 0.35s ease;
         }
 
         .top-row {
+          position: relative;
           display: flex;
-          flex-wrap: wrap;
-          align-items: center;
           justify-content: space-between;
+          align-items: center;
           gap: 12px;
         }
 
         .identity {
           display: flex;
           align-items: center;
-          gap: 14px;
+          gap: 13px;
           min-width: 0;
         }
 
-        .header-badge {
+        .icon-badge {
           width: 42px;
           height: 42px;
           border-radius: 12px;
-          border: 1px solid var(--mrs-divider);
-          background: var(--mrs-surface);
-          color: var(--mrs-muted);
           display: flex;
           align-items: center;
           justify-content: center;
+          background: var(--mrs-accent-soft);
+          border: 1px solid var(--mrs-accent-border);
+          color: var(--mrs-accent);
           flex-shrink: 0;
-          transition: all 0.25s ease;
         }
 
         .title-stack {
@@ -389,13 +774,14 @@ class ModernRolloSchalter extends HTMLElement {
           font-size: 1.06rem;
           font-weight: 700;
           letter-spacing: -0.01em;
+          color: var(--mrs-text);
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
         }
 
         .card-subtitle {
-          font-size: 0.75rem;
+          font-size: 0.77rem;
           color: var(--mrs-muted);
           white-space: nowrap;
           overflow: hidden;
@@ -403,720 +789,501 @@ class ModernRolloSchalter extends HTMLElement {
         }
 
         .gear-btn {
-          width: 34px;
-          height: 34px;
-          border-radius: 10px;
-          border: 1px solid var(--mrs-divider);
-          background: var(--mrs-seg-bg);
+          appearance: none;
+          border: 1px solid var(--mrs-border);
+          background: var(--mrs-surface);
           color: var(--mrs-muted);
+          width: 32px;
+          height: 32px;
+          border-radius: 10px;
           display: inline-flex;
           align-items: center;
           justify-content: center;
           cursor: pointer;
+          flex-shrink: 0;
           transition: all 0.2s ease;
         }
 
-        .gear-btn:hover {
+        .gear-btn:hover,
+        .gear-btn.active {
           color: var(--mrs-text);
-          background: var(--mrs-surface-hover);
+          border-color: var(--mrs-accent);
         }
 
-        .hero-row {
+        .status-row {
+          position: relative;
           display: flex;
-          flex-wrap: wrap;
           align-items: center;
           justify-content: space-between;
-          gap: 16px;
-          margin-top: 16px;
-        }
-
-        .hero-left {
-          display: flex;
-          align-items: center;
-          gap: 14px;
+          gap: 12px;
+          margin-top: 14px;
           flex-wrap: wrap;
-        }
-
-        .hero-pos {
-          font-size: 2.6rem;
-          font-weight: 700;
-          line-height: 1;
-          letter-spacing: -0.03em;
-          font-variant-numeric: tabular-nums;
-          transition: color 0.25s ease;
-        }
-
-        .hero-unit {
-          font-size: 1.25rem;
-          font-weight: 500;
-          color: var(--mrs-muted);
-          margin-left: 4px;
         }
 
         .status-pill {
           display: inline-flex;
           align-items: center;
-          gap: 8px;
-          padding: 6px 12px;
-          border-radius: 9999px;
-          border: 1px solid var(--mrs-divider);
+          gap: 7px;
+          padding: 5px 12px;
+          border-radius: 999px;
           background: var(--mrs-surface);
-          font-size: 0.76rem;
+          border: 1px solid var(--mrs-border);
+          font-size: 0.77rem;
           font-weight: 600;
+          color: var(--mrs-text);
         }
 
         .status-dot {
-          width: 8px;
-          height: 8px;
-          border-radius: 9999px;
-          transition: all 0.25s ease;
+          width: 7px;
+          height: 7px;
+          border-radius: 50%;
+          background: var(--mrs-accent);
         }
 
-        .kpi-grid {
-          display: grid;
-          grid-template-columns: repeat(3, minmax(98px, 1fr));
-          gap: 10px;
-        }
-
-        @media (max-width: 600px) {
-          .kpi-grid { width: 100%; }
-        }
-
-        .kpi-card {
-          border-radius: 12px;
-          border: 1px solid var(--mrs-divider);
-          background: var(--mrs-surface);
-          padding: 10px 12px;
-          display: flex;
-          flex-direction: column;
-          gap: 3px;
-          min-width: 0;
-        }
-
-        .kpi-head {
-          display: flex;
+        .wx-badge {
+          display: none;
           align-items: center;
-          justify-content: space-between;
-          gap: 6px;
-          font-size: 0.72rem;
+          padding: 4px 10px;
+          border-radius: 999px;
+          background: var(--mrs-surface);
+          border: 1px solid var(--mrs-border);
+          font-size: 0.73rem;
           color: var(--mrs-muted);
-        }
-
-        .kpi-dot {
-          width: 8px;
-          height: 8px;
-          border-radius: 9999px;
-          flex-shrink: 0;
-        }
-
-        .kpi-val {
-          font-size: 1.04rem;
-          font-weight: 700;
-          line-height: 1.2;
           font-variant-numeric: tabular-nums;
         }
 
-        .kpi-sub {
-          font-size: 0.69rem;
-          color: var(--mrs-muted);
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
+        .stage-grid {
+          position: relative;
+          display: grid;
+          grid-template-columns: minmax(175px, 1.15fr) minmax(130px, 0.85fr);
+          gap: 16px;
+          margin-top: 16px;
+          align-items: stretch;
         }
 
-        .stage {
-          margin-top: 18px;
+        @media (max-width: 460px) {
+          .stage-grid {
+            grid-template-columns: 1fr;
+          }
+        }
+
+        .window-frame {
+          background: var(--mrs-surface);
+          border: 1px solid var(--mrs-border);
           border-radius: 16px;
-          border: 1px solid var(--mrs-stage-border);
-          background: var(--mrs-stage-bg);
-          padding: 18px 20px;
+          padding: 12px;
           display: flex;
-          align-items: center;
+          flex-direction: column;
           justify-content: center;
-          overflow: hidden;
+          align-items: center;
+          gap: 8px;
         }
 
-        .stage svg {
+        .window-svg {
           width: 100%;
-          max-width: 440px;
+          max-width: 280px;
           height: auto;
           display: block;
-          user-select: none;
+          border-radius: 10px;
+          overflow: hidden;
         }
 
-        .controls-grid {
-          margin-top: 16px;
-          display: grid;
-          grid-template-columns: repeat(${showStop ? 3 : 2}, minmax(0, 1fr));
+        .time-meta {
+          display: flex;
+          justify-content: space-between;
+          width: 100%;
+          font-size: 0.72rem;
+          color: var(--mrs-muted);
+          font-variant-numeric: tabular-nums;
+        }
+
+        .btn-col {
+          display: flex;
+          flex-direction: column;
           gap: 10px;
+          justify-content: center;
         }
 
         .ctrl-btn {
-          border-radius: 16px;
-          border: 1px solid var(--mrs-divider);
+          appearance: none;
+          border: 1px solid var(--mrs-border);
           background: var(--mrs-surface);
           color: var(--mrs-text);
-          padding: 16px 12px;
+          border-radius: 14px;
+          padding: 15px 14px;
           display: flex;
           align-items: center;
           justify-content: center;
-          gap: 10px;
-          cursor: pointer;
-          font-family: inherit;
-          font-size: 0.94rem;
+          gap: 9px;
+          font-size: 0.96rem;
           font-weight: 600;
-          transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.14s ease, box-shadow 0.2s ease;
-        }
-
-        @media (max-width: 520px) {
-          .ctrl-btn {
-            flex-direction: column;
-            gap: 6px;
-            font-size: 0.85rem;
-          }
+          cursor: pointer;
+          flex: 1;
+          transition: all 0.18s ease;
         }
 
         .ctrl-btn:hover {
           background: var(--mrs-surface-hover);
+          border-color: var(--mrs-accent-border);
         }
 
         .ctrl-btn:active {
-          transform: scale(0.975);
+          transform: scale(0.98);
         }
 
-        .footer {
-          margin-top: 14px;
-          padding-top: 12px;
-          border-top: 1px solid var(--mrs-divider);
-          display: flex;
-          flex-wrap: wrap;
-          align-items: center;
-          justify-content: space-between;
-          gap: 8px;
-          font-size: 0.74rem;
+        .ctrl-btn.active {
+          background: var(--mrs-accent-soft);
+          border-color: var(--mrs-accent);
+          color: var(--mrs-accent);
+          box-shadow: 0 0 18px var(--mrs-accent-soft);
+        }
+
+        .ctrl-btn.stop-btn {
+          flex: 0.78;
+          font-size: 0.88rem;
           color: var(--mrs-muted);
         }
 
-        .footer code {
-          font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-          font-size: 0.7rem;
+        .ctrl-btn.stop-btn:hover {
+          color: var(--mrs-text);
         }
 
-        .footer-badge {
-          padding: 2px 10px;
-          border-radius: 9999px;
-          border: 1px solid var(--mrs-divider);
-          background: var(--mrs-surface);
-          font-size: 0.69rem;
-          font-weight: 500;
-        }
-
-        .drawer {
+        .settings-panel {
           display: none;
-          border-top: 1px solid var(--mrs-divider);
-          background: var(--mrs-elevated);
-          padding: 18px 22px;
+          position: relative;
+          margin-top: 14px;
+          padding: 12px;
+          border-radius: 12px;
+          background: var(--mrs-surface);
+          border: 1px solid var(--mrs-border);
         }
 
-        .drawer.open {
+        .settings-panel.open {
           display: block;
         }
 
-        .drawer-grid {
-          display: grid;
-          grid-template-columns: 1.15fr 0.85fr;
-          gap: 18px;
-        }
-
-        @media (max-width: 720px) {
-          .drawer-grid { grid-template-columns: 1fr; }
-        }
-
-        .field-row {
-          display: grid;
-          grid-template-columns: 1fr 1fr;
-          gap: 10px;
+        .settings-title {
+          font-size: 0.8rem;
+          font-weight: 600;
           margin-bottom: 10px;
         }
 
-        .field-label {
-          display: flex;
-          flex-direction: column;
-          gap: 4px;
-          font-size: 0.74rem;
-          font-weight: 500;
-          color: var(--mrs-muted);
-        }
-
-        .field-input {
-          padding: 8px 10px;
-          border-radius: 10px;
-          border: 1px solid var(--mrs-divider);
-          background: var(--mrs-bg);
-          color: var(--mrs-text);
-          font-family: inherit;
-          font-size: 0.8rem;
-          outline: none;
-        }
-
-        .swatch-row {
+        .settings-grid {
           display: flex;
           flex-wrap: wrap;
+          gap: 10px 14px;
           align-items: center;
-          gap: 10px;
-          padding: 10px 12px;
-          border-radius: 10px;
-          border: 1px solid var(--mrs-divider);
-          background: var(--mrs-bg);
-          font-size: 0.75rem;
+          font-size: 0.78rem;
           color: var(--mrs-muted);
+        }
+
+        .swatches {
+          display: inline-flex;
+          gap: 6px;
         }
 
         .swatch-btn {
-          width: 22px;
-          height: 22px;
-          border-radius: 9999px;
-          border: 2px solid rgba(255, 255, 255, 0.25);
+          width: 19px;
+          height: 19px;
+          border-radius: 50%;
+          border: 2px solid rgba(127, 127, 127, 0.35);
           cursor: pointer;
           padding: 0;
         }
 
-        .yaml-box {
-          border-radius: 10px;
-          border: 1px solid rgba(255, 255, 255, 0.12);
-          background: #0d1117;
-          color: #e6edf3;
-          padding: 12px;
-          overflow: auto;
-          max-height: 220px;
-          font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-          font-size: 0.72rem;
-          line-height: 1.5;
-          white-space: pre;
-        }
-
-        .copy-btn {
-          padding: 4px 10px;
-          border-radius: 8px;
+        .mini-btn {
+          margin-top: 10px;
+          background: var(--mrs-accent);
           border: none;
-          background: #f97316;
-          color: #09090b;
-          font-size: 0.74rem;
+          color: #ffffff;
+          border-radius: 8px;
+          padding: 6px 12px;
+          font-size: 0.76rem;
           font-weight: 600;
           cursor: pointer;
         }
 
-        .drawer-head {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          margin-bottom: 8px;
-          font-size: 0.84rem;
-          font-weight: 600;
+        /* Wetter-Animationen im SVG */
+        @keyframes wxTwinkle {
+          0%, 100% { opacity: 0.25; }
+          50% { opacity: 1; }
         }
+        .wx-twinkle { animation: wxTwinkle 2.8s ease-in-out infinite; }
+        .wx-twinkle.t2 { animation-delay: -1.1s; animation-duration: 3.4s; }
+        .wx-twinkle.t3 { animation-delay: -2.0s; animation-duration: 2.3s; }
+
+        @keyframes wxSunPulse {
+          0%, 100% { transform: scale(1); opacity: 0.20; }
+          50% { transform: scale(1.16); opacity: 0.34; }
+        }
+        .wx-sun-pulse { animation: wxSunPulse 4.2s ease-in-out infinite; transform-origin: center; }
+
+        @keyframes wxCloudDrift {
+          0%, 100% { transform: translateX(-6px); }
+          50% { transform: translateX(8px); }
+        }
+        .wx-cloud-1 { animation: wxCloudDrift 11s ease-in-out infinite; }
+        .wx-cloud-2 { animation: wxCloudDrift 15s ease-in-out infinite reverse; }
+
+        @keyframes wxRainFall {
+          0% { transform: translate(0, -18px); opacity: 0; }
+          15% { opacity: 0.85; }
+          100% { transform: translate(-18px, 68px); opacity: 0; }
+        }
+        .wx-rain { animation: wxRainFall 0.75s linear infinite; }
+
+        @keyframes wxSnowFall {
+          0% { transform: translate(0, -16px); opacity: 0; }
+          15% { opacity: 0.95; }
+          50% { transform: translate(7px, 34px); }
+          100% { transform: translate(-5px, 78px); opacity: 0; }
+        }
+        .wx-snow { animation: wxSnowFall 3.2s ease-in-out infinite; }
+
+        @keyframes wxLightning {
+          0%, 84%, 88%, 100% { opacity: 0; }
+          85%, 87% { opacity: 0.85; }
+          86% { opacity: 0.1; }
+        }
+        .wx-flash { animation: wxLightning 5.2s infinite; }
+        .wx-bolt { animation: wxLightning 5.2s infinite; }
+
+        @keyframes wxFogDrift {
+          0%, 100% { transform: translateX(-14px); }
+          50% { transform: translateX(18px); }
+        }
+        .wx-fog-1 { animation: wxFogDrift 14s ease-in-out infinite; }
+        .wx-fog-2 { animation: wxFogDrift 18s ease-in-out infinite reverse; }
+
+        @keyframes wxWindStreak {
+          0% { transform: translateX(-28px); opacity: 0; }
+          25% { opacity: 0.7; }
+          80% { opacity: 0.5; }
+          100% { transform: translateX(34px); opacity: 0; }
+        }
+        .wx-wind { animation: wxWindStreak 2.9s linear infinite; }
+        .wx-wind-2 { animation-delay: -1.4s; animation-duration: 3.3s; }
       </style>
 
       <ha-card>
-        <div class="ambient-glow" id="${this._uid}-glow"></div>
+        <div class="ambient-glow"></div>
 
-        <div class="inner">
-          <!-- Kopfzeile -->
-          <div class="top-row">
-            <div class="identity">
-              <div class="header-badge" id="${this._uid}-badge">
-                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="3" width="18" height="18" rx="2"></rect>
-                  <line x1="3" y1="8" x2="21" y2="8"></line>
-                  <line x1="3" y1="12" x2="21" y2="12"></line>
-                  <line x1="12" y1="12" x2="12" y2="17"></line>
-                  <polyline points="9 15 12 18 15 15"></polyline>
-                </svg>
-              </div>
-
-              <div class="title-stack">
-                <div class="card-title" id="${this._uid}-title">${this._esc(this._getDisplayTitle())}</div>
-                <div class="card-subtitle" id="${this._uid}-subtitle">${this._esc(this._config.entity)} · Manuelle Fahrzeit</div>
-              </div>
-            </div>
-
-            <button class="gear-btn" id="${this._uid}-gear" type="button" title="Fahrzeiten, Farbe & YAML anpassen">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="3"></circle>
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        <div class="top-row">
+          <div class="identity">
+            <div class="icon-badge">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+                <line x1="3" y1="9" x2="21" y2="9"></line>
+                <line x1="3" y1="13" x2="21" y2="13"></line>
+                <line x1="12" y1="13" x2="12" y2="21"></line>
               </svg>
-            </button>
-          </div>
-
-          <!-- Hero-Zeile -->
-          <div class="hero-row">
-            <div class="hero-left">
-              <div class="hero-pos" id="${this._uid}-hero-pos">100<span class="hero-unit">%</span></div>
-              <div class="status-pill">
-                <span class="status-dot" id="${this._uid}-status-dot"></span>
-                <span id="${this._uid}-status-text">Offen</span>
-              </div>
             </div>
-
-            <div class="kpi-grid">
-              <div class="kpi-card">
-                <div class="kpi-head">
-                  <span>Behang</span>
-                  <span class="kpi-dot" id="${this._uid}-kpi-dot-pos"></span>
-                </div>
-                <div class="kpi-val" id="${this._uid}-kpi-pos">0 %</div>
-                <div class="kpi-sub">geschlossen</div>
-              </div>
-
-              <div class="kpi-card">
-                <div class="kpi-head">
-                  <span>Rauf / Runter</span>
-                </div>
-                <div class="kpi-val" id="${this._uid}-kpi-times">${this._config.travel_time_up} / ${this._config.travel_time_down} s</div>
-                <div class="kpi-sub">Fahrzeit</div>
-              </div>
-
-              <div class="kpi-card">
-                <div class="kpi-head">
-                  <span>Restzeit</span>
-                  <span class="kpi-dot" id="${this._uid}-kpi-dot-rem"></span>
-                </div>
-                <div class="kpi-val" id="${this._uid}-kpi-rem">–</div>
-                <div class="kpi-sub" id="${this._uid}-kpi-rem-sub">Bereit</div>
-              </div>
+            <div class="title-stack">
+              <span class="card-title" id="${u}-title">${this._esc(this._config.title || this._config.name || this._config.entity)}</span>
+              <span class="card-subtitle" id="${u}-subtitle">${this._esc(this._config.subtitle || 'Rollo-Steuerung')}</span>
             </div>
           </div>
 
-          <!-- Animierte SVG-Fensterbühne -->
-          <div class="stage">
-            <svg viewBox="0 0 360 190" aria-label="Animiertes Rollo-Fenster">
+          <button class="gear-btn" id="${u}-gear" title="Farbe & YAML anpassen">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+          </button>
+        </div>
+
+        <div class="status-row">
+          <div class="status-pill">
+            <span class="status-dot" id="${u}-status-dot"></span>
+            <span id="${u}-status-text">Offen · 0 %</span>
+          </div>
+          <div class="wx-badge" id="${u}-wx-badge"></div>
+        </div>
+
+        <div class="stage-grid">
+          <div class="window-frame">
+            <svg class="window-svg" viewBox="0 0 260 170" xmlns="http://www.w3.org/2000/svg">
               <defs>
-                <linearGradient id="${this._uid}-sky" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" style="stop-color: var(--win-sky-top);" />
-                  <stop offset="100%" style="stop-color: var(--win-sky-bot);" />
-                </linearGradient>
-
-                <pattern id="${this._uid}-slats" width="220" height="12" patternUnits="userSpaceOnUse">
-                  <rect width="220" height="6" style="fill: var(--slat-fill-1);" />
-                  <rect y="6" width="220" height="6" style="fill: var(--slat-fill-2);" />
-                  <line x1="0" y1="11.5" x2="220" y2="11.5" style="stroke: var(--slat-stroke);" stroke-width="1" />
-                </pattern>
-
-                <clipPath id="${this._uid}-clip">
-                  <rect x="62" y="24" width="236" height="142" rx="4" />
+                <clipPath id="${u}-glass-clip">
+                  <rect x="10" y="10" width="240" height="150" rx="6" />
                 </clipPath>
+                <pattern id="${u}-slats" width="240" height="9" patternUnits="userSpaceOnUse">
+                  <rect width="240" height="8" fill="#374151" />
+                  <rect y="0" width="240" height="1.5" fill="rgba(255,255,255,0.16)" />
+                  <rect y="8" width="240" height="1" fill="rgba(0,0,0,0.45)" />
+                </pattern>
               </defs>
 
-              <!-- Äußerer & innerer Rahmen -->
-              <rect x="52" y="14" width="256" height="162" rx="10"
-                    style="fill: var(--win-frame-outer); stroke: var(--win-frame-stroke);" stroke-width="1.5" />
-              <rect x="60" y="22" width="240" height="146" rx="5"
-                    style="fill: var(--win-frame-inner);" />
+              <!-- Außenrahmen -->
+              <rect x="0" y="0" width="260" height="170" rx="10" fill="#1f2937" stroke="rgba(255,255,255,0.14)" stroke-width="2" />
 
-              <!-- Glasscheibe & Behang -->
-              <g clip-path="url(#${this._uid}-clip)">
-                <rect x="62" y="24" width="236" height="142" fill="url(#${this._uid}-sky)" />
-                <circle cx="248" cy="58" r="18" style="fill: var(--win-sun);" />
-                <ellipse cx="132" cy="64" rx="28" ry="10" fill="rgba(255,255,255,0.16)" />
-                <ellipse cx="152" cy="58" rx="18" ry="8" fill="rgba(255,255,255,0.14)" />
+              <!-- Glasscheibe mit dynamischem Wetter -->
+              <g clip-path="url(#${u}-glass-clip)">
+                <g id="${u}-weather-layer"></g>
 
-                <rect x="177" y="24" width="6" height="142" style="fill: var(--win-mullion);" />
-                <rect x="62" y="92" width="236" height="5" style="fill: var(--win-mullion);" />
+                <!-- Sprossenkreuz -->
+                <rect x="128" y="10" width="4" height="150" fill="rgba(255,255,255,0.22)" />
+                <rect x="10" y="83" width="240" height="4" fill="rgba(255,255,255,0.22)" />
 
-                <rect id="${this._uid}-blind-rect" x="62" y="24" width="236" height="0" fill="url(#${this._uid}-slats)" />
-                <rect id="${this._uid}-blind-bar" x="62" y="20" width="236" height="6" rx="2"
-                      style="fill: var(--slat-bottom); stroke: rgba(0,0,0,0.22);" stroke-width="0.6" />
-              </g>
-
-              <!-- Rollladenkasten & Fensterbank -->
-              <rect x="46" y="8" width="268" height="20" rx="5"
-                    style="fill: var(--win-sill); stroke: var(--win-frame-stroke);" stroke-width="1.2" />
-              <line x1="60" y1="22" x2="300" y2="22" stroke="rgba(0,0,0,0.28)" stroke-width="2" />
-
-              <rect x="40" y="168" width="280" height="12" rx="4"
-                    style="fill: var(--win-sill); stroke: var(--win-frame-stroke);" stroke-width="1.2" />
-
-              <!-- Richtungspfeil-Badge rechts neben dem Fenster -->
-              <g id="${this._uid}-motion" opacity="0" style="transition: opacity 0.2s ease;">
-                <rect x="318" y="70" width="32" height="50" rx="10"
-                      style="fill: var(--mrs-surface); stroke: var(--win-frame-stroke);" stroke-width="1.2" />
-                <g id="${this._uid}-arrow" transform="translate(334, 95)">
-                  <path d="M0 -10 L0 10 M-6 -4 L0 -10 L6 -4" fill="none" stroke="#f97316" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+                <!-- Rollo-Behang -->
+                <g id="${u}-shutter">
+                  <rect x="10" y="10" width="240" height="0" id="${u}-shutter-rect" fill="url(#${u}-slats)" />
+                  <rect x="10" y="10" width="240" height="5" rx="1.5" id="${u}-shutter-bar" fill="#6b7280" />
                 </g>
               </g>
+
+              <!-- Rollladenkasten oben -->
+              <rect x="6" y="4" width="248" height="10" rx="4" fill="#111827" stroke="rgba(255,255,255,0.12)" stroke-width="1" />
             </svg>
+
+            <div class="time-meta">
+              <span id="${u}-time-up">▲ ${this._config.travel_time_up} s</span>
+              <span id="${u}-pct-label">0 % geschlossen</span>
+              <span id="${u}-time-down">▼ ${this._config.travel_time_down} s</span>
+            </div>
           </div>
 
-          <!-- Steuertasten -->
-          <div class="controls-grid">
-            <button class="ctrl-btn" id="${this._uid}-btn-up" type="button">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+          <div class="btn-col">
+            <button class="ctrl-btn" id="${u}-btn-up" title="Rauf">
+              <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="18 15 12 9 6 15"></polyline>
               </svg>
               <span>Rauf</span>
             </button>
 
-            ${showStop ? `
-              <button class="ctrl-btn" id="${this._uid}-btn-stop" type="button">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
-                  <rect x="5" y="5" width="14" height="14" rx="2.5"></rect>
-                </svg>
-                <span>Stopp</span>
-              </button>
-            ` : ''}
+            ${stopBtnHtml}
 
-            <button class="ctrl-btn" id="${this._uid}-btn-down" type="button">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <button class="ctrl-btn" id="${u}-btn-down" title="Runter">
+              <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="6 9 12 15 18 9"></polyline>
               </svg>
               <span>Runter</span>
             </button>
           </div>
-
-          <!-- Fußzeile -->
-          <div class="footer">
-            <span>Sendet nur <code>open_cover</code>, <code>close_cover</code> &amp; <code>stop_cover</code></span>
-            <span class="footer-badge">Keine Auto-Abschaltung</span>
-          </div>
         </div>
 
-        <!-- Aufklappbares Schnellmenü & YAML-Export -->
-        <div class="drawer ${this._settingsOpen ? 'open' : ''}" id="${this._uid}-drawer">
-          <div class="drawer-grid">
-            <div>
-              <div class="drawer-head"><span>Fahrzeiten &amp; Design</span></div>
-              <div class="field-row">
-                <label class="field-label">
-                  Titel / Name
-                  <input class="field-input" id="${this._uid}-cfg-title" type="text" value="${this._esc(this._getDisplayTitle())}" />
-                </label>
-                <label class="field-label">
-                  Theme
-                  <select class="field-input" id="${this._uid}-cfg-theme">
-                    <option value="auto" ${this._config.theme === 'auto' ? 'selected' : ''}>Auto (HA-Theme)</option>
-                    <option value="dark" ${this._config.theme === 'dark' ? 'selected' : ''}>Dark Mode</option>
-                    <option value="light" ${this._config.theme === 'light' ? 'selected' : ''}>Light Mode</option>
-                  </select>
-                </label>
-              </div>
-              <div class="field-row">
-                <label class="field-label">
-                  Fahrzeit Rauf (s)
-                  <input class="field-input" id="${this._uid}-cfg-up" type="number" step="0.5" min="0.5" max="300" value="${this._config.travel_time_up}" />
-                </label>
-                <label class="field-label">
-                  Fahrzeit Runter (s)
-                  <input class="field-input" id="${this._uid}-cfg-down" type="number" step="0.5" min="0.5" max="300" value="${this._config.travel_time_down}" />
-                </label>
-              </div>
-              <div class="swatch-row">
-                <span>Akzentfarbe:</span>
-                <input id="${this._uid}-cfg-accent" type="color" value="${this._esc(this._config.accent_color)}" />
-                ${ACCENT_SWATCHES.map((c) => `<button type="button" class="swatch-btn" data-swatch="${c}" style="background:${c};" title="${c}"></button>`).join('')}
-              </div>
-            </div>
-
-            <div>
-              <div class="drawer-head">
-                <span>Dashboard-YAML</span>
-                <button type="button" class="copy-btn" id="${this._uid}-copy-yaml">YAML kopieren</button>
-              </div>
-              <pre class="yaml-box" id="${this._uid}-yaml"></pre>
-            </div>
-          </div>
-        </div>
+        <div class="settings-panel" id="${u}-settings"></div>
       </ha-card>
     `;
 
     this._bindEvents();
-    this._renderYaml();
-    this._renderUi(this._getRemainingSec());
   }
 
   _bindEvents() {
-    const $ = (id) => this.shadowRoot.getElementById(`${this._uid}-${id}`);
+    const u = this._uid;
+    this.shadowRoot.getElementById(`${u}-btn-up`)?.addEventListener('click', () => this._sendCommand('open'));
+    this.shadowRoot.getElementById(`${u}-btn-down`)?.addEventListener('click', () => this._sendCommand('close'));
+    this.shadowRoot.getElementById(`${u}-btn-stop`)?.addEventListener('click', () => this._sendCommand('stop'));
 
-    $('btn-up')?.addEventListener('click', () => this._sendAction('up'));
-    $('btn-down')?.addEventListener('click', () => this._sendAction('down'));
-    $('btn-stop')?.addEventListener('click', () => this._sendAction('stop'));
-
-    $('gear')?.addEventListener('click', () => {
+    this.shadowRoot.getElementById(`${u}-gear`)?.addEventListener('click', () => {
       this._settingsOpen = !this._settingsOpen;
-      $('drawer')?.classList.toggle('open', this._settingsOpen);
-      this._renderYaml();
+      this.shadowRoot.getElementById(`${u}-gear`).classList.toggle('active', this._settingsOpen);
+      this.shadowRoot.getElementById(`${u}-settings`).classList.toggle('open', this._settingsOpen);
+      if (this._settingsOpen) this._renderSettingsPanel();
     });
+  }
 
-    $('cfg-title')?.addEventListener('input', (e) => {
-      this._config.title = e.target.value;
-      this._renderUi(this._getRemainingSec());
-      this._renderYaml();
-    });
+  _renderPosition() {
+    const u = this._uid;
+    const rect = this.shadowRoot.getElementById(`${u}-shutter-rect`);
+    const bar = this.shadowRoot.getElementById(`${u}-shutter-bar`);
+    const pctLabel = this.shadowRoot.getElementById(`${u}-pct-label`);
+    const statusText = this.shadowRoot.getElementById(`${u}-status-text`);
+    const btnUp = this.shadowRoot.getElementById(`${u}-btn-up`);
+    const btnDown = this.shadowRoot.getElementById(`${u}-btn-down`);
+    const tUp = this.shadowRoot.getElementById(`${u}-time-up`);
+    const tDown = this.shadowRoot.getElementById(`${u}-time-down`);
 
-    $('cfg-theme')?.addEventListener('change', (e) => {
-      this._config.theme = e.target.value;
-      this._structKey = '';
-      this._syncStructureIfNeeded();
-    });
+    const clamped = Math.max(0, Math.min(100, this._position));
+    const rounded = Math.round(clamped);
+    const shutterHeight = (clamped / 100) * 146;
 
-    $('cfg-up')?.addEventListener('input', (e) => {
-      this._config.travel_time_up = Math.max(0.5, parseFloat(e.target.value) || 30);
-      this._renderUi(this._getRemainingSec());
-      this._renderYaml();
-    });
+    if (rect) rect.setAttribute('height', shutterHeight.toFixed(1));
+    if (bar) bar.setAttribute('y', (10 + shutterHeight).toFixed(1));
+    if (pctLabel) pctLabel.textContent = `${rounded} % geschlossen`;
+    if (tUp) tUp.textContent = `▲ ${this._config.travel_time_up} s`;
+    if (tDown) tDown.textContent = `▼ ${this._config.travel_time_down} s`;
 
-    $('cfg-down')?.addEventListener('input', (e) => {
-      this._config.travel_time_down = Math.max(0.5, parseFloat(e.target.value) || 30);
-      this._renderUi(this._getRemainingSec());
-      this._renderYaml();
-    });
+    if (statusText) {
+      if (this._direction === 'opening') {
+        statusText.textContent = `Fährt hoch · ${rounded} %`;
+      } else if (this._direction === 'closing') {
+        statusText.textContent = `Fährt runter · ${rounded} %`;
+      } else if (rounded <= 2) {
+        statusText.textContent = 'Offen';
+      } else if (rounded >= 98) {
+        statusText.textContent = 'Geschlossen';
+      } else {
+        statusText.textContent = `Gestoppt · ${rounded} %`;
+      }
+    }
 
-    $('cfg-accent')?.addEventListener('input', (e) => {
+    if (btnUp) btnUp.classList.toggle('active', this._direction === 'opening');
+    if (btnDown) btnDown.classList.toggle('active', this._direction === 'closing');
+  }
+
+  _renderSettingsPanel() {
+    const panel = this.shadowRoot.getElementById(`${this._uid}-settings`);
+    if (!panel) return;
+
+    panel.innerHTML = `
+      <div class="settings-title">Design & Fahrzeiten (Live-Vorschau)</div>
+      <div class="settings-grid">
+        <label style="display:flex; align-items:center; gap:6px;">
+          Akzentfarbe:
+          <input type="color" id="${this._uid}-s-color" value="${this._esc(this._config.accent_color)}" />
+        </label>
+        <div class="swatches">
+          ${MRS_ACCENT_SWATCHES.map((c) => `<button class="swatch-btn" data-swatch="${c}" style="background:${c};"></button>`).join('')}
+        </div>
+        <label><input type="checkbox" id="${this._uid}-s-sun" ${this._config.use_sun ? 'checked' : ''} /> Nacht-Erkennung (sun.sun)</label>
+      </div>
+      <button class="mini-btn" id="${this._uid}-s-copy">YAML für Dashboard kopieren</button>
+    `;
+
+    panel.querySelector(`#${this._uid}-s-color`).addEventListener('input', (e) => {
       this._config.accent_color = e.target.value;
-      this._renderUi(this._getRemainingSec());
-      this._renderYaml();
+      this._applyThemeColors();
     });
 
-    this.shadowRoot.querySelectorAll('[data-swatch]').forEach((btn) => {
+    panel.querySelectorAll('[data-swatch]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const c = btn.dataset.swatch;
+        const c = btn.getAttribute('data-swatch');
         this._config.accent_color = c;
-        const input = $('cfg-accent');
-        if (input) input.value = c;
-        this._renderUi(this._getRemainingSec());
-        this._renderYaml();
+        panel.querySelector(`#${this._uid}-s-color`).value = c;
+        this._applyThemeColors();
       });
     });
 
-    $('copy-yaml')?.addEventListener('click', (e) => {
-      const btn = e.currentTarget;
-      const yamlText = $('yaml')?.textContent || '';
+    panel.querySelector(`#${this._uid}-s-sun`).addEventListener('change', (e) => {
+      this._config.use_sun = e.target.checked;
+      this._lastWeatherKey = '';
+      this._updateWeatherScene();
+    });
+
+    panel.querySelector(`#${this._uid}-s-copy`).addEventListener('click', async (e) => {
+      const yaml = `type: custom:modern-rollo-schalter
+entity: ${this._config.entity}
+title: "${this._config.title}"
+subtitle: "${this._config.subtitle}"
+accent_color: "${this._config.accent_color}"
+travel_time_down: ${this._config.travel_time_down}
+travel_time_up: ${this._config.travel_time_up}
+show_stop: ${this._config.show_stop}
+weather_entity: "${this._config.weather_entity}"
+use_sun: ${this._config.use_sun}`;
+
       try {
-        const ta = document.createElement('textarea');
-        ta.value = yamlText;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        btn.textContent = 'Kopiert!';
-        setTimeout(() => { btn.textContent = 'YAML kopieren'; }, 1800);
-      } catch (_) {
-        btn.textContent = 'Fehler';
-        setTimeout(() => { btn.textContent = 'YAML kopieren'; }, 1800);
+        await navigator.clipboard.writeText(yaml);
+        e.target.textContent = 'Kopiert!';
+        setTimeout(() => { e.target.textContent = 'YAML für Dashboard kopieren'; }, 2000);
+      } catch {
+        prompt('YAML kopieren:', yaml);
       }
     });
   }
-
-  /* --------------------------------------------------------------------------
-     UI Live-Update (Animation, KPIs & Buttons)
-     -------------------------------------------------------------------------- */
-  _renderUi(remainingSec = 0) {
-    const $ = (id) => this.shadowRoot.getElementById(`${this._uid}-${id}`);
-    if (!$('blind-rect')) return;
-
-    const rgb = this._hexToRgb(this._config.accent_color);
-    const accent = this._rgbCss(rgb);
-    const openPct = Math.round((1 - this._closedFrac) * 100);
-    const closedPct = Math.round(this._closedFrac * 100);
-    const isMoving = this._direction !== 'idle';
-
-    // SVG-Behang
-    const h = this._closedFrac * GLASS_HEIGHT;
-    $('blind-rect').setAttribute('height', h.toFixed(2));
-    $('blind-bar').setAttribute('y', (24 + h - 4).toFixed(2));
-
-    // Richtungspfeil
-    $('motion').setAttribute('opacity', isMoving ? '1' : '0');
-    const arrow = $('arrow');
-    arrow.querySelector('path').setAttribute('stroke', accent);
-    arrow.setAttribute('transform', this._direction === 'down'
-      ? 'translate(334, 95) rotate(180)'
-      : 'translate(334, 95)');
-
-    // Titel, Ambient Glow & Header Badge
-    $('title').textContent = this._getDisplayTitle();
-    $('glow').style.backgroundColor = accent;
-    $('glow').style.opacity = isMoving ? '0.15' : closedPct > 0 ? '0.09' : '0.04';
-
-    const badge = $('badge');
-    badge.style.color = isMoving || closedPct > 0 ? accent : 'var(--mrs-muted)';
-    badge.style.borderColor = isMoving || closedPct > 0 ? this._rgbCss(rgb, 0.5) : 'var(--mrs-divider)';
-    badge.style.background = isMoving || closedPct > 0 ? this._rgbCss(rgb, 0.14) : 'var(--mrs-surface)';
-
-    // Hero-Anzeige & Status-Pill
-    const heroPos = $('hero-pos');
-    heroPos.innerHTML = `${openPct}<span class="hero-unit">%</span>`;
-    heroPos.style.color = isMoving ? accent : 'var(--mrs-text)';
-
-    const statusDot = $('status-dot');
-    const statusText = $('status-text');
-    const stateObj = this._hass?.states?.[this._config.entity];
-
-    if (stateObj && stateObj.state === 'unavailable') {
-      statusText.textContent = 'Nicht verfügbar';
-      statusDot.style.background = '#ef4444';
-      statusDot.style.boxShadow = 'none';
-    } else if (this._direction === 'up') {
-      statusText.textContent = 'Fährt hoch';
-      statusDot.style.background = accent;
-      statusDot.style.boxShadow = `0 0 8px ${this._rgbCss(rgb, 0.8)}`;
-    } else if (this._direction === 'down') {
-      statusText.textContent = 'Fährt runter';
-      statusDot.style.background = accent;
-      statusDot.style.boxShadow = `0 0 8px ${this._rgbCss(rgb, 0.8)}`;
-    } else if (closedPct >= 100) {
-      statusText.textContent = 'Geschlossen';
-      statusDot.style.background = '#6b7280';
-      statusDot.style.boxShadow = 'none';
-    } else if (closedPct <= 0) {
-      statusText.textContent = 'Offen';
-      statusDot.style.background = '#10b981';
-      statusDot.style.boxShadow = '0 0 8px rgba(16, 185, 129, 0.6)';
-    } else {
-      statusText.textContent = `Gestoppt · ${openPct} % offen`;
-      statusDot.style.background = accent;
-      statusDot.style.boxShadow = 'none';
-    }
-
-    // KPI-Kacheln
-    $('kpi-pos').textContent = `${closedPct} %`;
-    $('kpi-dot-pos').style.background = closedPct > 0 ? accent : '#6b7280';
-    $('kpi-times').textContent = `${this._config.travel_time_up} / ${this._config.travel_time_down} s`;
-    $('kpi-rem').textContent = isMoving ? `${remainingSec.toFixed(1)} s` : '–';
-    $('kpi-rem-sub').textContent = isMoving ? 'verbleibend' : 'Bereit';
-    $('kpi-dot-rem').style.background = isMoving ? accent : '#6b7280';
-
-    // Button-Highlight
-    const styleBtn = (el, active) => {
-      if (!el) return;
-      el.style.borderColor = active ? this._rgbCss(rgb, 0.6) : 'var(--mrs-divider)';
-      el.style.background = active ? this._rgbCss(rgb, 0.14) : 'var(--mrs-surface)';
-      el.style.color = active ? accent : 'var(--mrs-text)';
-      el.style.boxShadow = active ? `0 0 18px -6px ${this._rgbCss(rgb, 0.55)}` : 'none';
-    };
-    styleBtn($('btn-up'), this._direction === 'up');
-    styleBtn($('btn-down'), this._direction === 'down');
-    styleBtn($('btn-stop'), false);
-  }
-
-  _renderYaml() {
-    const el = this.shadowRoot.getElementById(`${this._uid}-yaml`);
-    if (!el) return;
-    el.textContent = `type: custom:modern-rollo-schalter
-entity: ${this._config.entity}
-title: "${this._getDisplayTitle()}"
-accent_color: "${this._config.accent_color}"
-travel_time_up: ${this._config.travel_time_up}
-travel_time_down: ${this._config.travel_time_down}
-show_stop: ${this._config.show_stop}
-theme: ${this._config.theme}`;
-  }
 }
 
-/* ============================================================================
-   HOME ASSISTANT UI CARD EDITOR
-   ============================================================================ */
 class ModernRolloSchalterEditor extends HTMLElement {
   constructor() {
     super();
@@ -1129,11 +1296,13 @@ class ModernRolloSchalterEditor extends HTMLElement {
     this._config = {
       entity: '',
       title: '',
+      subtitle: '',
       accent_color: '#f97316',
-      travel_time_up: 30,
       travel_time_down: 30,
+      travel_time_up: 30,
       show_stop: true,
-      theme: 'auto',
+      weather_entity: '',
+      use_sun: true,
       ...config
     };
     this._render();
@@ -1141,24 +1310,36 @@ class ModernRolloSchalterEditor extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
-    const dl = this.shadowRoot?.getElementById('cover-entities');
-    if (dl && dl.children.length === 0) this._populateCovers(dl);
+    this._populateDatalists();
   }
 
-  _populateCovers(dl) {
+  _populateDatalists() {
     if (!this._hass?.states) return;
-    const covers = Object.keys(this._hass.states).filter((eid) => eid.startsWith('cover.'));
-    dl.innerHTML = covers
-      .map((eid) => `<option value="${eid}">${this._hass.states[eid].attributes?.friendly_name || eid}</option>`)
-      .join('');
+    const coverDl = this.shadowRoot?.getElementById('mrs-cover-list');
+    const wxDl = this.shadowRoot?.getElementById('mrs-weather-list');
+
+    if (coverDl && coverDl.children.length === 0) {
+      const covers = Object.keys(this._hass.states).filter((eid) => eid.startsWith('cover.'));
+      coverDl.innerHTML = covers
+        .map((eid) => `<option value="${eid}">${this._hass.states[eid].attributes?.friendly_name || eid}</option>`)
+        .join('');
+    }
+    if (wxDl && wxDl.children.length === 0) {
+      const weathers = Object.keys(this._hass.states).filter((eid) => eid.startsWith('weather.'));
+      wxDl.innerHTML = weathers
+        .map((eid) => `<option value="${eid}">${this._hass.states[eid].attributes?.friendly_name || eid}</option>`)
+        .join('');
+    }
   }
 
-  _emit() {
-    this.dispatchEvent(new CustomEvent('config-changed', {
-      detail: { config: { ...this._config } },
-      bubbles: true,
-      composed: true
-    }));
+  _emitChange() {
+    this.dispatchEvent(
+      new CustomEvent('config-changed', {
+        detail: { config: this._config },
+        bubbles: true,
+        composed: true
+      })
+    );
   }
 
   _esc(s) {
@@ -1168,74 +1349,111 @@ class ModernRolloSchalterEditor extends HTMLElement {
   _render() {
     this.shadowRoot.innerHTML = `
       <style>
-        .ed { display: flex; flex-direction: column; gap: 12px; padding: 6px 0; font-family: inherit; }
+        .editor { display: flex; flex-direction: column; gap: 12px; padding: 8px 0; font-family: inherit; }
         .row { display: flex; flex-direction: column; gap: 4px; }
-        .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-        .inline { display: flex; align-items: center; justify-content: space-between; }
-        label { font-size: 0.82rem; font-weight: 600; color: var(--primary-text-color); }
-        input[type="text"], input[type="number"], select {
+        .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        .row-inline { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+        label { font-size: 0.84rem; font-weight: 600; color: var(--primary-text-color); }
+        input[type="text"], input[type="number"] {
           padding: 8px 10px; border-radius: 8px; border: 1px solid var(--divider-color, #444);
           background: var(--card-background-color, #1c1c1e); color: var(--primary-text-color, #fff);
           font-size: 0.88rem; width: 100%; box-sizing: border-box;
         }
       </style>
-      <datalist id="cover-entities"></datalist>
-      <div class="ed">
+
+      <datalist id="mrs-cover-list"></datalist>
+      <datalist id="mrs-weather-list"></datalist>
+
+      <div class="editor">
         <div class="row">
-          <label>Rollo-Entität (cover.*)</label>
-          <input type="text" id="ed-entity" list="cover-entities" value="${this._esc(this._config.entity)}" placeholder="cover.rollo_kuche" />
+          <label>Rollo-Entität (Pflicht)</label>
+          <input type="text" id="ed-entity" list="mrs-cover-list" value="${this._esc(this._config.entity)}" placeholder="cover.rollo_kuche" />
         </div>
-        <div class="grid-2">
+
+        <div class="row-2">
           <div class="row">
-            <label>Titel (optional)</label>
-            <input type="text" id="ed-title" value="${this._esc(this._config.title)}" placeholder="Rollo Küche" />
+            <label>Kartentitel</label>
+            <input type="text" id="ed-title" value="${this._esc(this._config.title)}" placeholder="Küche" />
           </div>
           <div class="row">
-            <label>Theme</label>
-            <select id="ed-theme">
-              <option value="auto" ${this._config.theme === 'auto' ? 'selected' : ''}>Auto (HA-Theme)</option>
-              <option value="dark" ${this._config.theme === 'dark' ? 'selected' : ''}>Dark Mode</option>
-              <option value="light" ${this._config.theme === 'light' ? 'selected' : ''}>Light Mode</option>
-            </select>
+            <label>Untertitel</label>
+            <input type="text" id="ed-subtitle" value="${this._esc(this._config.subtitle)}" placeholder="Rollo Ostseite" />
           </div>
         </div>
-        <div class="grid-2">
+
+        <div class="row-2">
           <div class="row">
-            <label>Fahrzeit Rauf (Sekunden)</label>
-            <input type="number" step="0.5" min="0.5" max="300" id="ed-up" value="${this._config.travel_time_up}" />
+            <label>Fahrzeit Runter (Sek.)</label>
+            <input type="number" step="0.1" min="0.5" id="ed-down" value="${this._config.travel_time_down}" />
           </div>
           <div class="row">
-            <label>Fahrzeit Runter (Sekunden)</label>
-            <input type="number" step="0.5" min="0.5" max="300" id="ed-down" value="${this._config.travel_time_down}" />
+            <label>Fahrzeit Rauf (Sek.)</label>
+            <input type="number" step="0.1" min="0.5" id="ed-up" value="${this._config.travel_time_up}" />
           </div>
         </div>
-        <div class="inline">
-          <label>Akzentfarbe</label>
-          <input type="color" id="ed-accent" value="${this._esc(this._config.accent_color)}" />
+
+        <div class="row">
+          <label>Wetter-Entität für Fenster-Animation (optional)</label>
+          <input type="text" id="ed-weather" list="mrs-weather-list" value="${this._esc(this._config.weather_entity)}" placeholder="weather.forecast_home" />
         </div>
-        <div class="inline">
+
+        <div class="row-inline">
+          <label>Automatische Nacht-Erkennung (sun.sun)</label>
+          <input type="checkbox" id="ed-sun" ${this._config.use_sun !== false ? 'checked' : ''} />
+        </div>
+
+        <div class="row-inline">
           <label>Stopp-Taste anzeigen</label>
           <input type="checkbox" id="ed-stop" ${this._config.show_stop !== false ? 'checked' : ''} />
+        </div>
+
+        <div class="row-inline">
+          <label>Akzentfarbe</label>
+          <input type="color" id="ed-accent" value="${this._esc(this._config.accent_color)}" />
         </div>
       </div>
     `;
 
-    this._populateCovers(this.shadowRoot.getElementById('cover-entities'));
+    this._populateDatalists();
 
-    const bind = (id, key, transform = (v) => v, ev = 'input') => {
-      this.shadowRoot.getElementById(id).addEventListener(ev, (e) => {
-        this._config = { ...this._config, [key]: transform(e.target) };
-        this._emit();
-      });
-    };
-
-    bind('ed-entity', 'entity', (t) => t.value.trim(), 'change');
-    bind('ed-title', 'title', (t) => t.value);
-    bind('ed-theme', 'theme', (t) => t.value, 'change');
-    bind('ed-up', 'travel_time_up', (t) => Math.max(0.5, parseFloat(t.value) || 30));
-    bind('ed-down', 'travel_time_down', (t) => Math.max(0.5, parseFloat(t.value) || 30));
-    bind('ed-accent', 'accent_color', (t) => t.value);
-    bind('ed-stop', 'show_stop', (t) => t.checked, 'change');
+    this.shadowRoot.getElementById('ed-entity').addEventListener('change', (e) => {
+      this._config = { ...this._config, entity: e.target.value.trim() };
+      this._emitChange();
+    });
+    this.shadowRoot.getElementById('ed-title').addEventListener('input', (e) => {
+      this._config = { ...this._config, title: e.target.value };
+      this._emitChange();
+    });
+    this.shadowRoot.getElementById('ed-subtitle').addEventListener('input', (e) => {
+      this._config = { ...this._config, subtitle: e.target.value };
+      this._emitChange();
+    });
+    this.shadowRoot.getElementById('ed-down').addEventListener('change', (e) => {
+      const val = Number(e.target.value);
+      this._config = { ...this._config, travel_time_down: Number.isFinite(val) && val > 0 ? val : 30 };
+      this._emitChange();
+    });
+    this.shadowRoot.getElementById('ed-up').addEventListener('change', (e) => {
+      const val = Number(e.target.value);
+      this._config = { ...this._config, travel_time_up: Number.isFinite(val) && val > 0 ? val : 30 };
+      this._emitChange();
+    });
+    this.shadowRoot.getElementById('ed-weather').addEventListener('change', (e) => {
+      this._config = { ...this._config, weather_entity: e.target.value.trim() };
+      this._emitChange();
+    });
+    this.shadowRoot.getElementById('ed-sun').addEventListener('change', (e) => {
+      this._config = { ...this._config, use_sun: e.target.checked };
+      this._emitChange();
+    });
+    this.shadowRoot.getElementById('ed-stop').addEventListener('change', (e) => {
+      this._config = { ...this._config, show_stop: e.target.checked };
+      this._emitChange();
+    });
+    this.shadowRoot.getElementById('ed-accent').addEventListener('input', (e) => {
+      this._config = { ...this._config, accent_color: e.target.value };
+      this._emitChange();
+    });
   }
 }
 
@@ -1247,8 +1465,10 @@ if (!customElements.get('modern-rollo-schalter-editor')) {
 }
 
 window.customCards = window.customCards || [];
-window.customCards.push({
-  type: 'modern-rollo-schalter',
-  name: 'Modern Rollo-Schalter',
-  description: 'Animierte Rollo-Karte im einheitlichen Modern-Design mit manueller Fahrzeit, Restzeit-Anzeige und Dark/Light-Support.'
-});
+if (!window.customCards.some((c) => c.type === 'modern-rollo-schalter')) {
+  window.customCards.push({
+    type: 'modern-rollo-schalter',
+    name: 'Modern Rollo-Schalter',
+    description: 'Rollo-Steuerung mit animiertem Fenster, einstellbaren Fahrzeiten und Live-Wetter-Animationen.'
+  });
+}

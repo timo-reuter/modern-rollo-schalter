@@ -1,56 +1,63 @@
----
-
-### 3. `README.md`
-
-```markdown
 # Modern Rollo-Schalter
 
-Eine moderne, eigenständige Home-Assistant-Karte zum Steuern eines einzelnen Rollos (`cover.*`) mit animiertem SVG-Fenster, realistischen Fahrzeiten und ohne externe Abhängigkeiten. Im einheitlichen Design der *Modern Temperature Chart Card*, des *Modern Mehrfach-Dimm-Schalters* und des *Modern Mehrfach-Schalters*.
+Eine moderne Home-Assistant-Karte zum Steuern eines einzelnen Rollos (`cover.*`) mit animiertem SVG-Fenster und realistischen Fahrzeiten. Im einheitlichen Design der Modern Temperature Chart Card, des Modern Mehrfach-Dimm-Schalters und des Modern Mehrfach-Schalters.
 
-![Modern Rollo-Schalter](screenshot.png)
+Hell:
+
+![Modern Rollo-Schalter hell](modern-rollo-schalter-hell.png)
+
+Dunkel:
+
+![Modern Rollo-Schalter dunkel](modern-rollo-schalter-dunkel.png)
 
 ## Funktionen
 
-- **Klare Bedienung:** Große **Rauf**- und **Runter**-Tasten mit SVG-Icons sowie eine optionale **Stopp**-Taste.
-- **Reine Cover-Befehle:** Die Karte ruft ausschließlich `cover.open_cover`, `cover.close_cover` und `cover.stop_cover` auf. Es werden keine eigenen Abschalt-Timer an den Motor gesendet (Endabschaltung bzw. Laufzeitbegrenzung übernimmt weiterhin Home Assistant / der Aktor).
-- **Zeitgenaue Rollo-Animation:** Der Behang fährt im animierten Fenster exakt mit der eingestellten Dauer (`travel_time_down` / `travel_time_up`, auch Dezimalwerte wie `30.5`).
-- **Positionstreu nach F5 & Stopp:** Durch Speicherung des Startzeitpunkts läuft die Animation nach einem Seiten-Reload mit der korrekten Restzeit weiter. Bei **Stopp** bleibt der Behang genau an der aktuellen Position stehen.
-- **Dark & Light Mode:** Passt sich automatisch dem aktiven Home-Assistant-Theme an.
-- **Visueller Editor & Live-Menü:** Vollständiger UI-Editor für Entität und Fahrzeiten sowie ein Zahnrad-Schnellmenü mit 1-Klick-YAML-Export.
-
----
+- **Klare Bedienung:** Große Rauf- und Runter-Tasten mit SVG-Icons sowie eine optionale Stopp-Taste.
+- **Reine Cover-Befehle:** Die Karte ruft ausschließlich `cover.open_cover`, `cover.close_cover` und `cover.stop_cover` auf. Es werden keine Abschalt-Timer an den Motor gesendet – die Endabschaltung übernimmt weiterhin Home Assistant bzw. der Aktor.
+- **Zeitgenaue Rollo-Animation:** Der Behang fährt im animierten Fenster mit der eingestellten Dauer (`travel_time_down` / `travel_time_up`, auch Dezimalwerte wie `30.5`).
+- **Positionstreu nach F5 und Stopp:** Der Startzeitpunkt wird gemerkt, sodass die Animation nach einem Neuladen mit der richtigen Restzeit weiterläuft. Bei Stopp bleibt der Behang an der aktuellen Stelle stehen.
+- **Dark und Light Mode:** Nutzt die Theme-Variablen von Home Assistant, mit Ambient-Glow und feinen Rahmen.
+- **Visueller Editor und Zahnrad-Menü:** Entität, Fahrzeiten, Akzentfarbe und Stopp-Taste direkt in der Oberfläche einstellen, mit 1-Klick-YAML-Export.
 
 ## Installation
 
-### Über HACS (Empfohlen)
+### Über HACS (empfohlen)
 
-1. Öffne **HACS** in Home Assistant.
-2. Klicke oben rechts auf das **Drei-Punkte-Menü** → **Benutzerdefinierte Repositories**.
-3. Trage die Repository-URL ein:
-   `https://github.com/DEIN-GITHUB-NAME/modern-rollo-schalter`
-4. Wähle als Kategorie **Dashboard** und klicke auf **Hinzufügen**.
-5. Suche in HACS nach **Modern Rollo-Schalter**, installiere die Karte und lade den Browser neu.
+1. HACS öffnen, oben rechts Drei-Punkte-Menü → Benutzerdefinierte Repositories
+2. Repository-URL eintragen: `https://github.com/timo-reuter/modern-rollo-schalter`
+3. Kategorie Dashboard wählen und hinzufügen
+4. Nach Modern Rollo-Schalter suchen, installieren und Browser neu laden
 
 ### Manuelle Installation
 
-1. Lade die Datei `modern-rollo-schalter.js` aus dem [neuesten Release](https://github.com/DEIN-GITHUB-NAME/modern-rollo-schalter/releases) herunter.
-2. Kopiere sie in deinen Home-Assistant-Ordner `/config/www/modern-rollo-schalter.js`.
-3. Füge unter **Einstellungen → Dashboards → Drei-Punkte-Menü → Ressourcen** eine neue Ressource hinzu:
-   - **URL:** `/local/modern-rollo-schalter.js?v=1.0`
-   - **Ressourcentyp:** `JavaScript-Modul`
-4. Lade das Dashboard im Browser neu (`Strg + F5` bzw. `Cmd + Shift + R`).
-
----
+1. `modern-rollo-schalter.js` aus dem neuesten Release herunterladen
+2. Datei unter `/config/www/modern-rollo-schalter.js` ablegen
+3. Einstellungen → Dashboards → Ressourcen: URL `/local/modern-rollo-schalter.js?v=1.0`, Typ JavaScript-Modul
+4. Seite mit Strg + F5 neu laden
 
 ## Konfiguration
-
-Die Karte kann direkt über den visuellen Dashboard-Editor eingerichtet oder per YAML eingebunden werden:
 
 ```yaml
 type: custom:modern-rollo-schalter
 entity: cover.rollo_kuche
-title: "Küche"
-subtitle: "Rollo Ostseite"
+title: Küche
 accent_color: "#f97316"
 travel_time_down: 30
 travel_time_up: 30
+show_stop: true
+theme: auto
+```
+
+| Option | Standard | Beschreibung |
+|---|---|---|
+| `entity` | – | Rollo-Entität (`cover.*`), Pflicht |
+| `title` | leer | Kartentitel |
+| `accent_color` | `#f97316` | Akzentfarbe der Karte |
+| `travel_time_down` | `30` | Fahrzeit Runter in Sekunden (auch Dezimal, z. B. 30.5) |
+| `travel_time_up` | `30` | Fahrzeit Rauf in Sekunden |
+| `show_stop` | `true` | Stopp-Taste anzeigen |
+| `theme` | `auto` | `auto`, `dark` oder `light` |
+
+## Lizenz
+
+MIT
